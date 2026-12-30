@@ -5,6 +5,7 @@ use stardust_xr_fusion::{
 	client::{Client, DefaultHandler},
 	keymap::{KeymapStore, KeymapStoreExt},
 	project_local_resources,
+	spatial::SpatialRef,
 };
 use std::{
 	path::PathBuf,
@@ -30,6 +31,7 @@ pub mod default_panel_shell;
 pub const APP_ID: &str = "org.stardustxr.WaylandService";
 
 pub static CLIENT: OnceLock<Arc<Client<DefaultHandler>>> = OnceLock::new();
+pub static ROOT: OnceLock<SpatialRef> = OnceLock::new();
 pub static KEYMAP_STORE: OnceLock<KeymapStore> = OnceLock::new();
 pub static DEFAULT_PANEL_SHELL_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -59,13 +61,14 @@ async fn main() {
 		.with_line_number(true)
 		.init();
 
-	let (client, _) = Client::connect(&[&project_local_resources!("data")])
+	let (client, root) = Client::connect(&[&project_local_resources!("data")])
 		.await
 		.expect("failed to connect to the stardust server");
 	let client = Arc::new(client);
 	VkContext::init(&client)
 		.await
 		.expect("failed to init vulkan");
+	_ = ROOT.set(root.spatial_ref);
 	_ = CLIENT.set(client.clone());
 
 	let _wayland =

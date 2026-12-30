@@ -1,5 +1,5 @@
 use crate::{
-	CLIENT,
+	CLIENT, ROOT,
 	client::{Client, Message},
 	default_panel_shell::spawn_default_panel_shell,
 	error::{WaylandError, WaylandResult},
@@ -128,11 +128,11 @@ async fn create_panel_item(
 		return Some(panel_item);
 	}
 	let spatial_ref = if let Some(token) = spatial_token
-		&& let Some(spatial_ref) = client.startup_token_spatial(token).await
+		&& let Some(spatial) = client.startup_token_spatial(token).await
 	{
-		spatial_ref
+		spatial.spatial_ref
 	} else {
-		match Spatial::new(client, client.root(), Transform::IDENTITY).await {
+		match Spatial::new_floating(client, ROOT.wait(), Transform::IDENTITY).await {
 			Ok((_, spatial_ref)) => spatial_ref,
 			Err(e) => {
 				tracing::error!("failed to create spatial for toplevel: {e}");

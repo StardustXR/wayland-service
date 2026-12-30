@@ -12,7 +12,6 @@ use gluon_ipc::{Handler, Interface, Node, RefExt, ToRef};
 use mint::{Vector2, Vector3};
 use parking_lot::Mutex;
 use stardust_xr_fusion::{
-	client::FrameInfo,
 	dmatex::{DmatexRef, DmatexSubmitRelease},
 	drawable::{Lines, LinesExt, MaterialParameter, Model, ModelExt, ModelPart},
 	fields::{Field, FieldExt, FieldRef, FieldSample, Shape},
@@ -24,7 +23,7 @@ use stardust_xr_fusion::{
 	types::{Resource, Size2, rgba_linear},
 };
 use stardust_xr_molecules::{
-	Derezzable, FrameSensitive, UIElement,
+	Derezzable, UIElement,
 	grabbable::{Grabbable, GrabbableSettings, PointerMode},
 	lines::arrow,
 };
@@ -229,8 +228,7 @@ impl PanelItemUi {
 			.wl_surface()
 			.current_size()
 			.unwrap_or([1, 1].into());
-		let (root, root_ref) = Spatial::new(client, &at, Transform::IDENTITY).await?;
-		root.set_parent_in_place(client.root().clone())?;
+		let (root, root_ref) = Spatial::new_floating(client, &at, Transform::IDENTITY).await?;
 		let (field_spatial, field_spatial_ref) =
 			Spatial::new(client, &root_ref, Transform::IDENTITY).await?;
 		let (field, _) = Field::new(
@@ -243,20 +241,17 @@ impl PanelItemUi {
 		.await?;
 		let grabbable = Grabbable::new(
 			client,
-			root_ref.clone(),
-			Transform::IDENTITY,
+			root.clone(),
+			None,
 			field.clone(),
 			GrabbableSettings {
 				max_distance: 0.05,
-				linear_momentum: None,
-				angular_momentum: None,
 				pointer_mode: PointerMode::Align,
 				containable: true,
 				poseable: true,
 			},
 		)
 		.await?;
-		field_spatial.set_parent(grabbable.content_parent().spatial_ref().await?)?;
 		let (model_spatial, _) = Spatial::new(
 			client,
 			&field_spatial_ref,
@@ -264,8 +259,7 @@ impl PanelItemUi {
 		)
 		.await?;
 		let (model, part) = panel_model(&model_spatial).await?;
-		let content_parent = grabbable.content_parent().clone();
-		let derezzable = Derezzable::new(client, content_parent.clone(), field.clone()).await?;
+		let derezzable = Derezzable::new(client, root.clone(), field.clone()).await?;
 		let acceptor_indicator = Lines::new(client, &field_spatial, vec![]).await?;
 		let query = ItemHandlerQuery::new(
 			Arc::downgrade(toplevel),
@@ -303,14 +297,14 @@ impl PanelItemUi {
 			async move {
 				let mut recv = FRAME_EVENT_PROVIDER.subscribe();
 				loop {
-					let frame_info = match recv.recv().await {
+					match recv.recv().await {
 						Err(RecvError::Closed) => break,
 						Err(RecvError::Lagged(v)) => {
 							tracing::warn!("Missed {v} frame events");
 							continue;
 						}
-						Ok(v) => v,
-					};
+						Ok(_) => (),
+					}
 					let Some(obj) = obj.upgrade() else {
 						break;
 					};
@@ -318,7 +312,7 @@ impl PanelItemUi {
 						break;
 					}
 					// tracing::info!("got frame event");
-					obj.update_input(frame_info).await
+					obj.update_input().await
 				}
 			}
 		});
@@ -335,11 +329,9 @@ impl PanelItemUi {
 		});
 		Ok(Arc::new(backend))
 	}
-	async fn update_input(&self, frame_info: FrameInfo) {
+	async fn update_input(&self) {
 		let mut grabbable = self.grabbable.write().await;
-		if grabbable.handle_events() {
-			grabbable.frame(&frame_info);
-		}
+		grabbable.handle_events();
 		// only try to capture into an acceptor once the user lets go, so
 		// dragging the panel through an acceptor's field doesn't snap it in.
 		let just_released = grabbable.grab_action().actor_stopped();
@@ -423,7 +415,7 @@ impl PanelItemUi {
 				part,
 			},
 		);
-		children.layout();
+		children.layout(&self.content);
 		Ok(())
 	}
 }
@@ -436,19 +428,20 @@ struct ChildPanels {
 }
 impl ChildPanels {
 	/// geometry is relative to the parent surface, so everything is redone whenever any of it moves
-	fn layout(&self) {
+	fn layout(&self, content: &SpatialRef) {
 		let m = PANEL_WIDTH / self.size.x.max(1) as f32;
 		for c in self.panels.values() {
 			let (origin, depth) = self.placement(&c.info);
 			let g = c.info.geometry.size;
 			let x = (origin.x as f32 + g.x as f32 / 2.0 - self.size.x as f32 / 2.0) * m;
 			let y = (self.size.y as f32 / 2.0 - origin.y as f32 - g.y as f32 / 2.0) * m;
-			_ = c
-				.spatial
-				.set_local_transform(Transform::from_translation_scale(
+			_ = c.spatial.set_transform(
+				content.clone(),
+				Transform::from_translation_scale(
 					[x, y, PANEL_THICKNESS * depth as f32],
 					[g.x as f32 * m, g.y as f32 * m, PANEL_THICKNESS],
-				));
+				),
+			);
 		}
 	}
 	/// pixels from the toplevel's corner, and how many surfaces deep so each level sits in front of its parent
@@ -561,11 +554,11 @@ impl PanelShellHandler for PanelItemUi {
 		let size = Self::get_size([new_size.x as usize, new_size.y as usize]);
 		_ = self
 			.model_spatial
-			.set_local_transform(Transform::from_scale(size));
+			.set_transform(self.content.clone(), Transform::from_scale(size));
 		_ = self.field.set_shape(Shape::Box { size });
 		let mut children = self.children.write().await;
 		children.size = new_size;
-		children.layout();
+		children.layout(&self.content);
 	}
 
 	async fn toplevel_max_size(&self, _ctx: gluon_ipc::Context, _max_size: Option<Size2>) {}
@@ -593,7 +586,7 @@ impl PanelShellHandler for PanelItemUi {
 		if let Some(c) = children.panels.get_mut(&child_id) {
 			c.info.geometry = geometry;
 		}
-		children.layout();
+		children.layout(&self.content);
 	}
 
 	/// takes the whole subtree with it, same as other shells
